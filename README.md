@@ -15,7 +15,7 @@ Current capabilities include:
 * AO to MO integral transformation
 * MP2 correlation energy calculation
 * Modular structure suitable for learning and extension
-* Simple Makefile-based build system
+* CMake-based build system
 * Example molecular geometry files (.xyz), output files (.out) and Gaussian 16 results (.log)
 
 ---
@@ -31,7 +31,8 @@ Current capabilities include:
 ├── linalg.cpp        # Linear algebra utilities
 ├── globals.cpp       # Global variables and shared data
 ├── utils.cpp         # Utility functions
-├── Makefile          # Build configuration
+├── CMakeLists.txt    # CMake build configuration
+├── Makefile          # Makefile build configuration
 ├── h2o.xyz           # Example molecule: water
 ├── DPPBz.xyz         # Example molecule: DPPBz
 └── test/             # Test files and results
@@ -41,61 +42,92 @@ Current capabilities include:
 
 # Dependencies
 
-You must install the following dependencies:
+* CMake 3.18 or later
+* A C++ compiler supporting C++11 or later (GCC or Clang)
+* Libint2 with a CMake package that provides `Libint2::int-cxx-static` or `Libint2::cxx`
+* Eigen3 with its CMake package configuration
 
-Required:
-
-* C++ compiler supporting C++11 or later (g++, clang++)
-* Libint2
-* Eigen
+CMake enables OpenMP when it is available.
 
 ---
 
 # Installing Libint2
 
-```
-
-see https://github.com/evaleev/libint
-
-```
+See the [Libint2 project](https://github.com/evaleev/libint) for installation instructions.
 
 ---
 
 # Build Instructions
 
-modify the libint2 and Eigen path in Makefile and compile using:
+From the repository root, configure and build with CMake.
 
-```
-make
+```bash
+cmake -S . -B build
+cmake --build build
 ```
 
-This produces the executable:
+CMake searches for the Libint2 and Eigen3 package configurations automatically. If Libint2 is installed outside the default search paths, pass its installation prefix as `Libint2_ROOT`.
 
+```bash
+cmake -S . -B build -DLibint2_ROOT=/path/to/libint2/install
+cmake --build build
 ```
-MP2
-```
+
+Use `CMAKE_PREFIX_PATH` to add installation prefixes for either dependency. If you know the location of `Libint2Config.cmake` or `libint2-config.cmake`, you can also set `Libint2_DIR` to the directory containing that file.
+
+CMake prefers the precompiled `libint2-cxx.a` through `Libint2::int-cxx-static` when the Libint2 package exports that target. Otherwise, it uses `Libint2::cxx`.
+
+With a single-configuration generator such as Unix Makefiles or Ninja, the executable is `build/MP2` and the build type defaults to `Release`.
 
 ---
 
 # Running the Program
 
-set parallelism
+Set the thread count and run an example from the repository root.
 
-```
+```bash
 export LIBINT_NUM_THREADS=20
+./build/MP2 h2o.xyz aug-cc-pVTZ
 ```
 
-run example:
+To run the DPPBz example, use the following command.
 
-```
-./MP2 h2o.xyz aug-cc-pVTZ
+```bash
+./build/MP2 DPPBz.xyz def2-SVP
 ```
 
-or:
+MP2 uses frozen core by default. Use `--frozen-core` to select it explicitly or
+`--full` to correlate all electrons.
 
+```bash
+./build/MP2 h2o.xyz aug-cc-pVTZ --frozen-core
+./build/MP2 h2o.xyz aug-cc-pVTZ --full
 ```
-./MP2 DPPBz.xyz def2-SVP
-```
+
+For neutral, closed-shell, all-electron calculations, the program freezes the
+lowest-energy occupied orbitals in the MP2 step and includes every virtual
+orbital. The output shows the number of frozen and correlated occupied orbitals.
+
+The molecular count is the sum of the atomic counts below. The 6-31G and
+6-311G families, including diffuse and polarized variants, use the `FreezeG2`
+convention. Other bases use the largest noble-gas core. Both conventions keep
+the outer core s and p orbitals of K, Ca, Rb, and Sr in the correlation space.
+[Gaussian Frozen Core Options](https://wild.life.nctu.edu.tw/~jsyu/compchem/g09/g09ur/k_fc.htm)
+
+| Elements | Other basis sets | 6-31G and 6-311G families |
+| --- | ---: | ---: |
+| H–He | 0 | 0 |
+| Li–Ne | 1 | 1 |
+| Na–Ca | 5 | 5 |
+| Sc–Zn | 9 | 9 |
+| Ga–Kr | 9 | 14 |
+| Rb–Sr | 14 | 14 |
+| Y–Cd | 18 | 18 |
+| In–I | 18 | 23 |
+
+The existing STO-3G initial guess sets the H–I element range. For In–I with a
+6-31G or 6-311G family basis supplied by Libint2, the table extends the G2 rule
+to the filled 4d shell.
 
 The program will:
 
@@ -105,6 +137,26 @@ The program will:
 4. Perform Hartree-Fock calculation
 5. Transform integrals to MO basis
 6. Compute MP2 correlation energy
+
+## Molden orbital export
+
+`hf.molden` contains the RHF orbitals and orbital energies. Add
+`--natural-orbitals` to write a separate `mp2-no.molden` file in the current
+directory after MP2 completes.
+
+```bash
+LIBINT_NUM_THREADS=1 ./build/MP2 --natural-orbitals h2o.xyz aug-cc-pVDZ
+```
+
+The MP2 file contains all retained orbitals of the unrelaxed, spin-summed MP2
+density, sorted by decreasing natural occupation. `Occup=` records the natural
+occupation, and `Ene=` uses zero as a placeholder. In frozen-core mode, the core
+orbitals retain their RHF coefficients and occupation of 2.
+
+MP2 requires at least one active occupied orbital and one virtual orbital. If
+MP2 is skipped and `--natural-orbitals` is set, the program exports `hf.molden`
+as usual and then exits with an error. It only creates or replaces
+`mp2-no.molden` after a successful export.
 
 ---
 

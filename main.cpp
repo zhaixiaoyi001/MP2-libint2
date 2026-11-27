@@ -28,14 +28,54 @@ int main(int argc, char* argv[]) {
   using std::endl;
 
   try {
+    std::vector<std::string> positional_args;
+    std::string mp2_option;
+    bool parse_options = true;
+    bool show_help = false;
+    bool export_natural_orbitals = false;
+    for (int i = 1; i < argc; ++i) {
+      const std::string arg = argv[i];
+      if (parse_options && arg == "--") {
+        parse_options = false;
+      } else if (parse_options && (arg == "--help" || arg == "-h")) {
+        show_help = true;
+      } else if (parse_options && arg == "--natural-orbitals") {
+        export_natural_orbitals = true;
+      } else if (parse_options && (arg == "--frozen-core" || arg == "--full")) {
+        if (!mp2_option.empty() && mp2_option != arg)
+          throw std::invalid_argument(
+              "--frozen-core and --full are mutually exclusive");
+        mp2_option = arg;
+      } else if (parse_options && !arg.empty() && arg.front() == '-') {
+        throw std::invalid_argument("Unknown option " + arg + ". See --help.");
+      } else {
+        positional_args.push_back(arg);
+      }
+    }
+    if (positional_args.size() > 2)
+      throw std::invalid_argument(
+          "Expected at most a geometry file and a basis set. See --help.");
+    if (show_help) {
+      cout << "Usage: " << argv[0]
+           << " [--frozen-core | --full] [--natural-orbitals] [geometry.xyz [basis]]\n"
+           << "  --frozen-core       Freeze core orbitals in MP2 (default)\n"
+           << "  --full              Correlate all electrons in MP2\n"
+           << "  --natural-orbitals  Write unrelaxed MP2 orbitals to mp2-no.molden\n"
+           << "                      Requires a completed MP2 calculation. RHF uses hf.molden.\n"
+           << "  Defaults: h2o.xyz aug-cc-pVDZ\n";
+      return 0;
+    }
+
+    const bool frozen_core = mp2_option != "--full";
+
     /*** =========================== ***/
     /*** initialize molecule         ***/
     /*** =========================== ***/
 
-    // read geometry from a file; by default read from h2o.xyz, else take
-    // filename (.xyz) from the command line
-    const auto filename = (argc > 1) ? argv[1] : "h2o.xyz";
-    const auto basisname = (argc > 2) ? argv[2] : "aug-cc-pVDZ";
+    const auto filename =
+        positional_args.empty() ? "h2o.xyz" : positional_args[0];
+    const auto basisname =
+        positional_args.size() < 2 ? "aug-cc-pVDZ" : positional_args[1];
     bool do_density_fitting = false;
     double cholesky_threshold = 1e-4;
     std::vector<Atom> atoms = read_geometry(filename);
@@ -66,6 +106,11 @@ int main(int argc, char* argv[]) {
     auto nelectron = 0;
     for (auto i = 0; i < atoms.size(); ++i) nelectron += atoms[i].atomic_number;
     const auto ndocc = nelectron / 2;
+    const int n_frozen =
+        frozen_core ? count_frozen_core_orbitals(atoms, basisname) : 0;
+    if (n_frozen > ndocc)
+      throw std::invalid_argument(
+          "Frozen core count exceeds the number of occupied orbitals");
     cout << "# of electrons = " << nelectron << endl;
 
     // compute the nuclear repulsion energy
@@ -144,8 +189,7 @@ int main(int argc, char* argv[]) {
     Matrix D;
     Matrix C;
     Matrix C_occ;
-    Matrix C_virt;
-    Matrix evals;
+    Eigen::VectorXd evals;
     {  // use SOAD as the guess density
       const auto tstart = std::chrono::high_resolution_clock::now();
 
@@ -287,20 +331,39 @@ int main(int argc, char* argv[]) {
 
     printf("** Hartree-Fock energy = %20.12f\n\n\n", ehf + enuc);
     printf("*******************************************************\n");
-    printf("**Start MP2 calculation\n");
 
-    C_occ = C.leftCols(ndocc);
-    C_virt = C.rightCols(C.cols()-ndocc);
-    // Calculate MP2 energy
+    const int n_active_occ = ndocc - n_frozen;
+    const auto n_virt = C.cols() - ndocc;
+    const char* mp2_skip_reason = nullptr;
+    if (n_active_occ == 0)
+      mp2_skip_reason = "no active occupied orbitals";
+    else if (n_virt == 0)
+      mp2_skip_reason = "no virtual orbitals";
+
+    if (mp2_skip_reason)
+      cout << "** MP2 skipped: " << mp2_skip_reason << endl;
+    else
+      printf("**Start MP2 calculation\n");
+    cout << "** MP2 mode = " << (frozen_core ? "Frozen core" : "Full") << '\n'
+         << "** Frozen occupied orbitals = " << n_frozen << '\n'
+         << "** Correlated occupied orbitals = " << n_active_occ << endl;
+
+    C_occ = C.middleCols(n_frozen, n_active_occ);
+    const Matrix C_virt = C.rightCols(n_virt);
+    const Eigen::VectorXd mp2_evals = evals.tail(n_active_occ + n_virt);
+    Matrix mp2_density;
 
     const auto tstart = std::chrono::high_resolution_clock::now();
-    auto emp2 = cal_mp2_batch(obs, C_occ, C_virt, evals, 80);
+    const double emp2 = cal_mp2_batch(obs, C_occ, C_virt, mp2_evals, 80,
+                                     export_natural_orbitals ? &mp2_density : nullptr);
     const auto tstop = std::chrono::high_resolution_clock::now();
     const std::chrono::duration<double> time_elapsed = tstop - tstart;
     
     printf("** MP2 correction energy = %20.12f\n", emp2);
     printf("** Total energy = %20.12f\n", ehf + enuc + emp2);
-    printf("** The MP2 computation completed in %10.5lf seconds.\n", time_elapsed.count());
+    if (!mp2_skip_reason)
+      printf("** The MP2 computation completed in %10.5lf seconds.\n",
+             time_elapsed.count());
 
     // try dumping orbs to a molden file
     try {
@@ -317,7 +380,20 @@ int main(int argc, char* argv[]) {
       if (std::strstr(e.what(), "molden::Export") == nullptr) throw e;
     }
 
-  libint2::finalize();  // done with libint
+    if (export_natural_orbitals) {
+      if (mp2_skip_reason) {
+        cerr << "Cannot export MP2 natural orbitals: MP2 was skipped ("
+             << mp2_skip_reason << ")." << endl;
+        libint2::finalize();
+        return 1;
+      }
+      const auto molden_file_name = "mp2-no.molden";
+      write_mp2_natural_orbitals(molden_file_name, atoms, obs, C, n_frozen,
+                                 mp2_density);
+      cout << "wrote MP2 natural orbitals to " << molden_file_name << endl;
+    }
+
+    libint2::finalize();  // done with libint
 
   }  // end of try block; if any exceptions occurred, report them and exit
      // cleanly

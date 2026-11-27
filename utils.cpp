@@ -20,7 +20,82 @@
  */
 
 #include "hartree_fock.h"
+#include <algorithm>
+#include <cerrno>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <numeric>
+#include <system_error>
 #include <libint2/chemistry/sto3g_atomic_density.h>
+#include <unistd.h>
+
+void write_mp2_natural_orbitals(const std::string& filename,
+                               const std::vector<Atom>& atoms,
+                               const BasisSet& obs, const Matrix& C,
+                               Eigen::Index n_frozen,
+                               const Matrix& density_mo) {
+  if (!density_mo.allFinite())
+    throw std::runtime_error("MP2 density contains non-finite values");
+
+  const Eigen::Index n_active = density_mo.rows();
+  Eigen::SelfAdjointEigenSolver<Matrix> solver(density_mo);
+  if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
+    throw std::runtime_error("Could not diagonalize the MP2 density");
+
+  Matrix natural_coefficients(C.rows(), C.cols());
+  natural_coefficients.leftCols(n_frozen) = C.leftCols(n_frozen);
+  natural_coefficients.rightCols(n_active).noalias() =
+      C.rightCols(n_active) * solver.eigenvectors();
+  if (!natural_coefficients.allFinite())
+    throw std::runtime_error("MP2 natural orbitals contain non-finite coefficients");
+
+  Eigen::VectorXd occupations(C.cols());
+  occupations.head(n_frozen).setConstant(2.0);
+  occupations.tail(n_active) = solver.eigenvalues();
+
+  std::vector<Eigen::Index> order(C.cols());
+  std::iota(order.begin(), order.end(), Eigen::Index{0});
+  std::stable_sort(order.begin(), order.end(), [&](Eigen::Index a, Eigen::Index b) {
+    return occupations(a) > occupations(b);
+  });
+
+  Matrix sorted_coefficients(C.rows(), C.cols());
+  Eigen::VectorXd sorted_occupations(C.cols());
+  for (Eigen::Index i = 0; i < C.cols(); ++i) {
+    sorted_coefficients.col(i) = natural_coefficients.col(order[i]);
+    sorted_occupations(i) = occupations(order[i]);
+  }
+
+  // The default Molden orbital energy is zero. Only occupations have meaning
+  // for the eigenvectors of the MP2 density.
+  const libint2::molden::Export exporter(atoms, obs, sorted_coefficients,
+                                         sorted_occupations);
+  std::string temporary_path = filename + ".XXXXXX";
+  const int fd = mkstemp(&temporary_path[0]);
+  if (fd == -1)
+    throw std::system_error(errno, std::generic_category(),
+                            "Could not create a temporary file for " + filename);
+
+  try {
+    if (close(fd) == -1)
+      throw std::system_error(errno, std::generic_category(),
+                              "Could not close the temporary file for " + filename);
+    std::ofstream output(temporary_path);
+    if (!output)
+      throw std::runtime_error("Could not open the temporary file for " + filename);
+    exporter.write(output);
+    output.close();
+    if (!output)
+      throw std::runtime_error("Could not write " + filename);
+    if (std::rename(temporary_path.c_str(), filename.c_str()) != 0)
+      throw std::system_error(errno, std::generic_category(),
+                              "Could not replace " + filename);
+  } catch (...) {
+    std::remove(temporary_path.c_str());
+    throw;
+  }
+}
 
 std::vector<Atom> read_geometry(const std::string& filename) {
   std::cout << "Will read geometry from " << filename << std::endl;
@@ -49,6 +124,48 @@ std::vector<Atom> read_geometry(const std::string& filename) {
     return libint2::read_dotxyz(iss);
   else
     throw std::invalid_argument{"only .xyz files are accepted"};
+}
+
+int count_frozen_core_orbitals(const std::vector<Atom>& atoms,
+                               const std::string& basisname) {
+  std::string basis_family;
+  for (const unsigned char ch : basisname) {
+    if (ch != '+') basis_family += static_cast<char>(std::tolower(ch));
+  }
+  const bool freeze_g2 = basis_family.rfind("6-31g", 0) == 0 ||
+                         basis_family.rfind("6-311g", 0) == 0 ||
+                         basis_family.rfind("mc-311g", 0) == 0;
+
+  struct CoreRange {
+    int last_atomic_number;
+    int default_count;
+    int g2_count;
+  };
+  // Gaussian FC counts. K/Ca and Rb/Sr retain their outer core s and p shells.
+  // Extend the G2 filled d-shell rule to In-I for Libint2's Pople basis sets.
+  static constexpr CoreRange core_ranges[] = {
+      {2, 0, 0},    // H-He
+      {10, 1, 1},   // Li-Ne
+      {20, 5, 5},   // Na-Ca
+      {30, 9, 9},   // Sc-Zn
+      {36, 9, 14},  // Ga-Kr
+      {38, 14, 14}, // Rb-Sr
+      {48, 18, 18}, // Y-Cd
+      {53, 18, 23}, // In-I
+  };
+
+  int count = 0;
+  for (const auto& atom : atoms) {
+    const auto range = std::find_if(
+        std::begin(core_ranges), std::end(core_ranges), [&](const CoreRange& core) {
+          return atom.atomic_number <= core.last_atomic_number;
+        });
+    if (atom.atomic_number < 1 || range == std::end(core_ranges))
+      throw std::invalid_argument("Frozen core supports atomic numbers 1 through 53. Got " +
+                                  std::to_string(atom.atomic_number));
+    count += freeze_g2 ? range->g2_count : range->default_count;
+  }
+  return count;
 }
 
 // computes Superposition-Of-Atomic-Densities guess for the molecular density

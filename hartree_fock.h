@@ -101,8 +101,15 @@ extern shellpair_data_t obs_shellpair_data;  // shellpair data for OBS
 
 // Utility functions
 std::vector<Atom> read_geometry(const std::string& filename);
+int count_frozen_core_orbitals(const std::vector<Atom>& atoms,
+                               const std::string& basisname);
 Matrix compute_soad_guess(const std::vector<Atom>& atoms);
 Matrix compute_shellblock_norm(const BasisSet& obs, const Matrix& A);
+void write_mp2_natural_orbitals(const std::string& filename,
+                               const std::vector<Atom>& atoms,
+                               const BasisSet& obs, const Matrix& C,
+                               Eigen::Index n_frozen,
+                               const Matrix& density_mo);
 
 // One-body integral functions
 template <Operator obtype,
@@ -164,17 +171,17 @@ std::vector<double> ao2mo_incore_batch(const BasisSet& obs,
                                     const Matrix& C_virt,
                                     const Matrix& C_virt_batch);
 
-// Calculate MP2 energy
+// Calculate MP2 energy. eps contains the energies of C_occ followed by C_virt.
 double cal_mp2_in_memory(const BasisSet& obs, 
                             const Matrix& C_occ, 
                             const Matrix& C_virt, 
                             const Eigen::VectorXd& eps);
 
-double cal_mp2_batch(const BasisSet& obs, 
-                         const Matrix& C_occ, 
-                         const Matrix& C_virt, 
-                         const Eigen::VectorXd& eps,
-                         const int max_memory);
+// Optional spin-summed, unrelaxed density in the same active MO space as eps.
+// An empty density indicates that MP2 was skipped.
+double cal_mp2_batch(const BasisSet& obs, const Matrix& C_occ,
+                     const Matrix& C_virt, const Eigen::VectorXd& eps,
+                     int max_memory, Matrix* density_mo = nullptr);
 
 // Parallelization utilities
 namespace libint2 {

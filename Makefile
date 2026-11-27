@@ -5,11 +5,11 @@
 CXX = g++
 CXXFLAGS = -std=c++11 -O3 -march=native -fopenmp -Wall
 CXXFLAGS_DBG = -std=c++11 -g -march=native -Wall
-CPPFLAGS = -I. -I/home/zhaixy/libint/libint2/include -I/usr/include/eigen3
+CPPFLAGS = -I. -I/home/zhaix/libint/build/install/include -I/usr/include/eigen3
 
 # Libraries
 LDFLAGS = -fopenmp
-LDLIBS = -L/home/zhaixy/libint/libint2/lib -lint2 -lpthread
+LDLIBS = -L/home/zhaix/libint/build/install/lib -lint2 -lpthread
 
 # Source files
 SRCS = main.cpp utils.cpp integrals.cpp linalg.cpp globals.cpp ao2mo.cpp

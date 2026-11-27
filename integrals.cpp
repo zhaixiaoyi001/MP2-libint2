@@ -22,6 +22,8 @@
 
 #include "hartree_fock.h"
 
+#include <algorithm>
+
 // Explicit instantiation of template functions
 template std::array<Matrix, libint2::operator_traits<libint2::Operator::overlap>::nopers>
 compute_1body_ints<libint2::Operator::overlap>(const BasisSet& obs, libint2::operator_traits<libint2::Operator::overlap>::oper_params_type oparams);
@@ -534,76 +536,109 @@ double cal_mp2_in_memory(const BasisSet& obs,
 }
 
 
+namespace {
+
+void accumulate_mp2_density(const std::vector<double>& mo_ints,
+                            const Eigen::VectorXd& eps, size_t first_b,
+                            size_t width, Matrix& amplitudes,
+                            Matrix& spin_adapted, Matrix& density) {
+    const size_t n_occ = amplitudes.rows();
+    const size_t n_virt = amplitudes.cols();
+    const size_t o_batch = n_occ * width;
+    auto occupied = density.topLeftCorner(n_occ, n_occ);
+    auto virtuals = density.bottomRightCorner(n_virt, n_virt);
+
+    // For each fixed (j,b), both free indices (i,a) span the full active
+    // space. Only the summed b index is tiled in the AO-to-MO transform.
+    for (size_t j = 0; j < n_occ; ++j) {
+        for (size_t b = 0; b < width; ++b) {
+            for (size_t i = 0; i < n_occ; ++i) {
+                for (size_t a = 0; a < n_virt; ++a) {
+                    const double direct = mo_ints[(i * n_virt + a) * o_batch + j * width + b];
+                    // (ib|ja) = (ja|ib), so the exchange uses the same batch.
+                    const double exchange = mo_ints[(j * n_virt + a) * o_batch + i * width + b];
+                    const double den = eps(i) + eps(j) - eps(n_occ + a) -
+                                       eps(n_occ + first_b + b);
+                    amplitudes(i, a) = direct / den;
+                    spin_adapted(i, a) = (2.0 * direct - exchange) / den;
+                }
+            }
+            occupied.noalias() -= amplitudes * spin_adapted.transpose();
+            virtuals.noalias() += amplitudes.transpose() * spin_adapted;
+        }
+    }
+}
+
+}  // namespace
+
 // 分批计算，时间复杂度换空间复杂度，解决内存问题
 // max_memory: GB
-double cal_mp2_batch(const BasisSet& obs, 
-                         const Matrix& C_occ, 
-                         const Matrix& C_virt, 
-                         const Eigen::VectorXd& eps,
-                         const int max_memory) {
-    const auto n_ao = obs.nbf();
-    const auto n_occ = C_occ.cols();
-    const auto n_virt = C_virt.cols();
+double cal_mp2_batch(const BasisSet& obs, const Matrix& C_occ,
+                     const Matrix& C_virt, const Eigen::VectorXd& eps,
+                     int max_memory, Matrix* density_mo) {
+    const size_t n_ao = obs.nbf();
+    const size_t n_occ = C_occ.cols();
+    const size_t n_virt = C_virt.cols();
+    if (n_occ == 0 || n_virt == 0) {
+        if (density_mo) density_mo->resize(0, 0);
+        return 0.0;
+    }
     const size_t ov = n_occ * n_virt;
 
     // 考虑 half_mo 、mo_ints 以及临时变量占用的内存
-    size_t mem_per_b = (size_t)n_occ * (n_ao * n_ao + n_occ * n_virt) * 8;
+    const size_t n_ao_pairs = n_ao * (n_ao + 1) / 2;
+    const size_t mem_per_b = n_occ * (n_ao_pairs + ov) * sizeof(double);
     size_t available_mem = (size_t)max_memory * 1024 * 1024 * 1024 * 0.9; // 留 10% 给临时变量
     size_t batch_size = available_mem / mem_per_b;
     if (batch_size < 1) batch_size = 1;
     if (batch_size > n_virt) batch_size = n_virt;
-    const size_t o_batch = n_occ * batch_size;
-    const size_t batch = n_virt / batch_size;
-    const size_t last_batch_size = n_virt % batch_size;
-    printf("---batch_size = %d, batch = %d, last_batch_size = %d.\n", batch_size, batch, last_batch_size);
-    
+    printf("---batch_size = %zu, batch = %zu, last_batch_size = %zu.\n",
+           batch_size, n_virt / batch_size, n_virt % batch_size);
+
+    Matrix amplitudes, spin_adapted;
+    if (density_mo) {
+        density_mo->setZero(n_occ + n_virt, n_occ + n_virt);
+        amplitudes.resize(n_occ, n_virt);
+        spin_adapted.resize(n_occ, n_virt);
+    }
+
     // --- 计算能量 ---
     std::cout << "Starting MP2 Energy Calculation..." << std::endl;
     double emp2 = 0.0;
 
-    for (auto batch_number = 0; batch_number < batch; ++batch_number) {
-        const Matrix& C_virt_batch = C_virt.middleCols(batch_number * batch_size, batch_size);
-        auto mo_ints = ao2mo_incore_batch(obs, C_occ, C_virt, C_virt_batch);
+    for (size_t first_b = 0; first_b < n_virt; first_b += batch_size) {
+        const size_t width = std::min(batch_size, n_virt - first_b);
+        const size_t o_batch = n_occ * width;
+        const Matrix C_virt_batch = C_virt.middleCols(first_b, width);
+        const auto mo_ints = ao2mo_incore_batch(obs, C_occ, C_virt, C_virt_batch);
 
         double emp2_batch = 0.0;
         #pragma omp parallel for reduction(+:emp2_batch) collapse(2)
-        for (int i = 0; i < n_occ; ++i) {
-            for (int j = 0; j < n_occ; ++j) {
-                for (int a = 0; a < n_virt; ++a) {
-                    for (int b = 0; b < batch_size; ++b) {
-                        int b_global = b + batch_number * batch_size;
-                        double iajb = mo_ints[(i * n_virt + a) * o_batch + (j * batch_size + b)];
-                        double jaib = mo_ints[(j * n_virt + a) * o_batch + (i * batch_size + b)]; //利用对称性索引
-                        double den = eps(i) + eps(j) - eps(n_occ + a) - eps(n_occ + b_global);
+        for (size_t i = 0; i < n_occ; ++i) {
+            for (size_t j = 0; j < n_occ; ++j) {
+                for (size_t a = 0; a < n_virt; ++a) {
+                    for (size_t b = 0; b < width; ++b) {
+                        const double iajb = mo_ints[(i * n_virt + a) * o_batch + j * width + b];
+                        const double jaib = mo_ints[(j * n_virt + a) * o_batch + i * width + b];
+                        const double den = eps(i) + eps(j) - eps(n_occ + a) -
+                                           eps(n_occ + first_b + b);
                         emp2_batch += iajb * (2.0 * iajb - jaib) / den;
                     }
                 }
             }
         }
         emp2 += emp2_batch;
-    }
-
-    if (last_batch_size > 0) {
-        const Matrix& C_virt_batch = C_virt.middleCols(batch * batch_size, last_batch_size);
-        auto mo_ints = ao2mo_incore_batch(obs, C_occ, C_virt, C_virt_batch);
-
-        double emp2_batch = 0.0;
-        #pragma omp parallel for reduction(+:emp2_batch) collapse(2)
-        for (int i = 0; i < n_occ; ++i) {
-            for (int j = 0; j < n_occ; ++j) {
-                for (int a = 0; a < n_virt; ++a) {
-                    for (int b = 0; b < last_batch_size; ++b) {
-                        int b_global = b + batch * batch_size;
-                        double iajb = mo_ints[(i * n_virt + a) * n_occ * last_batch_size + (j * last_batch_size + b)];
-                        double jaib = mo_ints[(j * n_virt + a) * n_occ * last_batch_size + (i * last_batch_size + b)];
-                        double den = eps(i) + eps(j) - eps(n_occ + a) - eps(n_occ + b_global);
-                        emp2_batch += iajb * (2.0 * iajb - jaib) / den;
-                    }
-                }
-            }
+        if (density_mo) {
+            accumulate_mp2_density(mo_ints, eps, first_b, width, amplitudes,
+                                   spin_adapted, *density_mo);
         }
-        emp2 += emp2_batch;
     }
-    
+
+    if (density_mo) {
+        // Add the transpose of the correlation correction and the RHF term.
+        Matrix& density = *density_mo;
+        density = (density + density.transpose()).eval();
+        density.diagonal().head(n_occ).array() += 2.0;
+    }
     return emp2;
 }
