@@ -162,26 +162,30 @@ std::tuple<Matrix, Matrix, size_t, double, double> gensqrtinv(
 // Two-index integral function
 Matrix compute_2body_2index_ints(const BasisSet& bs);
 
+// Optional Coulomb Schwarz bounds from compute_schwarz_ints() for obs.
+// A null pointer computes the bounds locally for the transformation or MP2 run.
 std::vector<double> ao2mo_incore_all(const BasisSet& obs,
                                     const Matrix& C_occ,
-                                    const Matrix& C_virt);
+                                    const Matrix& C_virt,
+                                    const Matrix* schwarz_bounds = nullptr);
 
 std::vector<double> ao2mo_incore_batch(const BasisSet& obs,
-                                    const Matrix& C_occ,
-                                    const Matrix& C_virt,
-                                    const Matrix& C_virt_batch);
+                                      const Matrix& C_occ,
+                                      const Matrix& C_virt,
+                                      const Matrix& C_virt_batch,
+                                      const Matrix* schwarz_bounds = nullptr);
 
 // Calculate MP2 energy. eps contains the energies of C_occ followed by C_virt.
-double cal_mp2_in_memory(const BasisSet& obs, 
-                            const Matrix& C_occ, 
-                            const Matrix& C_virt, 
-                            const Eigen::VectorXd& eps);
+double cal_mp2_in_memory(const BasisSet& obs, const Matrix& C_occ,
+                         const Matrix& C_virt, const Eigen::VectorXd& eps,
+                         const Matrix* schwarz_bounds = nullptr);
 
 // Optional spin-summed, unrelaxed density in the same active MO space as eps.
 // An empty density indicates that MP2 was skipped.
 double cal_mp2_batch(const BasisSet& obs, const Matrix& C_occ,
                      const Matrix& C_virt, const Eigen::VectorXd& eps,
-                     int max_memory, Matrix* density_mo = nullptr);
+                     int max_memory, Matrix* density_mo = nullptr,
+                     const Matrix* schwarz_bounds = nullptr);
 
 // Parallelization utilities
 namespace libint2 {

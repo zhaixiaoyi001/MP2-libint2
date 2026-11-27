@@ -138,6 +138,10 @@ The program will:
 5. Transform integrals to MO basis
 6. Compute MP2 correlation energy
 
+The MP2 AO-to-MO transformation uses Cauchy–Schwarz screening by default. It
+reuses the Hartree–Fock shell-pair bounds and skips shell quartets whose bound is
+below `1e-12`. The threshold bounds the magnitude of each discarded AO integral.
+
 ## Molden orbital export
 
 `hf.molden` contains the RHF orbitals and orbital energies. Add

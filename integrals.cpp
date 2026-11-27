@@ -505,16 +505,14 @@ Matrix compute_2body_fock_general(const BasisSet& obs, const Matrix& D,
  * C_virt: 虚拟轨道系数 (n_ao x n_virt)
  * eps: 轨道能量向量
  */
-double cal_mp2_in_memory(const BasisSet& obs, 
-                         const Matrix& C_occ, 
-                         const Matrix& C_virt, 
-                         const Eigen::VectorXd& eps) {
-    const auto n_ao = obs.nbf();
+double cal_mp2_in_memory(const BasisSet& obs, const Matrix& C_occ,
+                         const Matrix& C_virt, const Eigen::VectorXd& eps,
+                         const Matrix* schwarz_bounds) {
     const auto n_occ = C_occ.cols();
     const auto n_virt = C_virt.cols();
     const size_t ov = n_occ * n_virt;
     
-    auto mo_ints = ao2mo_incore_all(obs, C_occ, C_virt);
+    auto mo_ints = ao2mo_incore_all(obs, C_occ, C_virt, schwarz_bounds);
 
     // --- 计算能量 (O(N^4) 循环) ---
     std::cout << "Starting MP2 Energy Calculation..." << std::endl;
@@ -575,13 +573,19 @@ void accumulate_mp2_density(const std::vector<double>& mo_ints,
 // max_memory: GB
 double cal_mp2_batch(const BasisSet& obs, const Matrix& C_occ,
                      const Matrix& C_virt, const Eigen::VectorXd& eps,
-                     int max_memory, Matrix* density_mo) {
+                     int max_memory, Matrix* density_mo,
+                     const Matrix* schwarz_bounds) {
     const size_t n_ao = obs.nbf();
     const size_t n_occ = C_occ.cols();
     const size_t n_virt = C_virt.cols();
     if (n_occ == 0 || n_virt == 0) {
         if (density_mo) density_mo->resize(0, 0);
         return 0.0;
+    }
+    Matrix computed_bounds;
+    if (schwarz_bounds == nullptr) {
+        computed_bounds = compute_schwarz_ints<>(obs);
+        schwarz_bounds = &computed_bounds;
     }
     const size_t ov = n_occ * n_virt;
 
@@ -592,8 +596,6 @@ double cal_mp2_batch(const BasisSet& obs, const Matrix& C_occ,
     size_t batch_size = available_mem / mem_per_b;
     if (batch_size < 1) batch_size = 1;
     if (batch_size > n_virt) batch_size = n_virt;
-    printf("---batch_size = %zu, batch = %zu, last_batch_size = %zu.\n",
-           batch_size, n_virt / batch_size, n_virt % batch_size);
 
     Matrix amplitudes, spin_adapted;
     if (density_mo) {
@@ -606,11 +608,13 @@ double cal_mp2_batch(const BasisSet& obs, const Matrix& C_occ,
     std::cout << "Starting MP2 Energy Calculation..." << std::endl;
     double emp2 = 0.0;
 
+    std::cout << "Starting AO2MO Transformation..." << std::endl;
     for (size_t first_b = 0; first_b < n_virt; first_b += batch_size) {
         const size_t width = std::min(batch_size, n_virt - first_b);
         const size_t o_batch = n_occ * width;
         const Matrix C_virt_batch = C_virt.middleCols(first_b, width);
-        const auto mo_ints = ao2mo_incore_batch(obs, C_occ, C_virt, C_virt_batch);
+        const auto mo_ints =
+            ao2mo_incore_batch(obs, C_occ, C_virt, C_virt_batch, schwarz_bounds);
 
         double emp2_batch = 0.0;
         #pragma omp parallel for reduction(+:emp2_batch) collapse(2)

@@ -355,7 +355,8 @@ int main(int argc, char* argv[]) {
 
     const auto tstart = std::chrono::high_resolution_clock::now();
     const double emp2 = cal_mp2_batch(obs, C_occ, C_virt, mp2_evals, 80,
-                                     export_natural_orbitals ? &mp2_density : nullptr);
+                                     export_natural_orbitals ? &mp2_density : nullptr,
+                                     &K);
     const auto tstop = std::chrono::high_resolution_clock::now();
     const std::chrono::duration<double> time_elapsed = tstop - tstart;
     

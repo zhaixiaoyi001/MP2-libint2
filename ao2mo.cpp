@@ -5,9 +5,18 @@
 #include "hartree_fock.h"
 
 #include <algorithm>
-#include <utility>
+#include <cmath>
+#include <stdexcept>
 
 namespace {
+
+constexpr double schwarz_threshold = 1e-12;
+
+struct ShellPair {
+    size_t first;
+    size_t second;
+    double bound;
+};
 
 size_t lower_triangle_row(size_t row) {
     return row * (row + 1) / 2;
@@ -36,22 +45,36 @@ Matrix transform_ao_pair(const Matrix& integrals, const Matrix& C_occ,
 std::vector<double> ao2mo_incore(const BasisSet& obs,
                                 const Matrix& C_occ,
                                 const Matrix& C_virt,
-                                const Matrix& C_virt_batch) {
+                                const Matrix& C_virt_batch,
+                                const Matrix* schwarz_bounds) {
     const size_t n_ao = obs.nbf();
     const size_t ov = C_occ.cols() * C_virt.cols();
     const size_t o_batch = C_occ.cols() * C_virt_batch.cols();
     if (ov == 0 || o_batch == 0) return {};
 
+    Matrix computed_bounds;
+    if (schwarz_bounds == nullptr) {
+        computed_bounds = compute_schwarz_ints<>(obs);
+        schwarz_bounds = &computed_bounds;
+    }
+    const auto n_shells = static_cast<Eigen::Index>(obs.size());
+    if (schwarz_bounds->rows() != n_shells || schwarz_bounds->cols() != n_shells)
+        throw std::invalid_argument("Schwarz bounds must match the AO shell count");
+
     const auto shell2bf = obs.shell2bf();
-    std::vector<std::pair<size_t, size_t>> shell_pairs;
+    std::vector<ShellPair> shell_pairs;
     shell_pairs.reserve(lower_triangle_row(obs.size()));
     for (size_t s1 = 0; s1 < obs.size(); ++s1) {
         for (size_t s2 = 0; s2 <= s1; ++s2) {
-            shell_pairs.emplace_back(s1, s2);
+            const double bound = (*schwarz_bounds)(s1, s2);
+            if (!std::isfinite(bound) || bound < 0.0)
+                throw std::invalid_argument("Schwarz bounds must be finite and nonnegative");
+            shell_pairs.push_back({s1, s2, bound});
         }
     }
-
-    std::cout << "Starting AO2MO Transformation..." << std::endl;
+    auto ket_pairs = shell_pairs;
+    std::sort(ket_pairs.begin(), ket_pairs.end(),
+              [](const ShellPair& a, const ShellPair& b) { return a.bound > b.bound; });
 
     // (mu, nu | j, b) is symmetric in mu and nu. Store only mu >= nu,
     // with the row-major (j, b) block contiguous for each AO pair.
@@ -63,8 +86,16 @@ std::vector<double> ao2mo_incore(const BasisSet& obs,
         const auto& buf = engine.results();
 
         for (size_t pair = thread_id; pair < shell_pairs.size(); pair += nthreads) {
-            const auto s1 = shell_pairs[pair].first;
-            const auto s2 = shell_pairs[pair].second;
+            const auto& bra = shell_pairs[pair];
+            // Each AO integral in this quartet is bounded by the two shell-pair bounds.
+            const auto ket_end = std::partition_point(
+                ket_pairs.cbegin(), ket_pairs.cend(), [&bra](const ShellPair& ket) {
+                    return bra.bound * ket.bound >= schwarz_threshold;
+                });
+            if (ket_end == ket_pairs.cbegin()) continue;
+
+            const auto s1 = bra.first;
+            const auto s2 = bra.second;
             const auto n1 = obs[s1].size();
             const auto n2 = obs[s2].size();
             const auto bf1 = shell2bf[s1];
@@ -74,9 +105,9 @@ std::vector<double> ao2mo_incore(const BasisSet& obs,
 
             // (mu, nu | lambda, sigma) is also symmetric in lambda and sigma.
             // Compute only s3 >= s4 and fill the lower triangle of each matrix.
-            for (const auto& ket : shell_pairs) {
-                const auto s3 = ket.first;
-                const auto s4 = ket.second;
+            for (auto ket = ket_pairs.cbegin(); ket != ket_end; ++ket) {
+                const auto s3 = ket->first;
+                const auto s4 = ket->second;
                 const auto n3 = obs[s3].size();
                 const auto n4 = obs[s4].size();
                 const auto bf3 = shell2bf[s3];
@@ -145,13 +176,17 @@ std::vector<double> ao2mo_incore(const BasisSet& obs,
 
 std::vector<double> ao2mo_incore_all(const BasisSet& obs,
                                     const Matrix& C_occ,
-                                    const Matrix& C_virt) {
-    return ao2mo_incore(obs, C_occ, C_virt, C_virt);
+                                    const Matrix& C_virt,
+                                    const Matrix* schwarz_bounds) {
+    if (C_occ.cols() > 0 && C_virt.cols() > 0)
+        std::cout << "Starting AO2MO Transformation..." << std::endl;
+    return ao2mo_incore(obs, C_occ, C_virt, C_virt, schwarz_bounds);
 }
 
 std::vector<double> ao2mo_incore_batch(const BasisSet& obs,
                                       const Matrix& C_occ,
                                       const Matrix& C_virt,
-                                      const Matrix& C_virt_batch) {
-    return ao2mo_incore(obs, C_occ, C_virt, C_virt_batch);
+                                      const Matrix& C_virt_batch,
+                                      const Matrix* schwarz_bounds) {
+    return ao2mo_incore(obs, C_occ, C_virt, C_virt_batch, schwarz_bounds);
 }
