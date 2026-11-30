@@ -1,51 +1,26 @@
-# Makefile for program
-# Uses Libint2 and Eigen libraries
+BUILD_DIR ?= build
+DEBUG_BUILD_DIR ?= build-debug
+Libint2_ROOT ?= $(wildcard $(HOME)/libint/build/install)
+ecpint_ROOT ?= $(wildcard $(HOME)/libecpint/build/install)
+CMAKE_ARGS ?=
+CMAKE_ROOTS = $(if $(Libint2_ROOT),-DLibint2_ROOT="$(Libint2_ROOT)") \
+              $(if $(ecpint_ROOT),-Decpint_ROOT="$(ecpint_ROOT)")
 
-# Compiler and flags
-CXX = g++
-CXXFLAGS = -std=c++11 -O3 -march=native -fopenmp -Wall
-CXXFLAGS_DBG = -std=c++11 -g -march=native -Wall
-CPPFLAGS = -I. -I/home/zhaix/libint/build/install/include -I/usr/include/eigen3
+.PHONY: all MP2 debug clean
 
-# Libraries
-LDFLAGS = -fopenmp
-LDLIBS = -L/home/zhaix/libint/build/install/lib -lint2 -lpthread
+all: MP2
 
-# Source files
-SRCS = main.cpp utils.cpp integrals.cpp linalg.cpp globals.cpp ao2mo.cpp
-OBJS = $(SRCS:.cpp=.o)
-DEPS = hartree_fock.h
+MP2:
+	cmake -S . -B "$(BUILD_DIR)" $(CMAKE_ROOTS) -DCMAKE_BUILD_TYPE=Release $(CMAKE_ARGS)
+	cmake --build "$(BUILD_DIR)" --target MP2
+	cmake -E copy_if_different "$(BUILD_DIR)/MP2" MP2
 
-# Target executable
-TARGET = MP2
+debug:
+	cmake -S . -B "$(DEBUG_BUILD_DIR)" $(CMAKE_ROOTS) -DCMAKE_BUILD_TYPE=Debug $(CMAKE_ARGS)
+	cmake --build "$(DEBUG_BUILD_DIR)" --target MP2
+	cmake -E copy_if_different "$(DEBUG_BUILD_DIR)/MP2" MP2
 
-# Default target
-all: $(TARGET)
-
-# Release build
-$(TARGET): $(OBJS)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
-
-# Debug build
-debug: CXXFLAGS = $(CXXFLAGS_DBG)
-debug: LDFLAGS = 
-debug: $(TARGET)
-
-# Compile source files
-%.o: %.cpp $(DEPS)
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
-
-# Clean up
 clean:
-	rm -f $(OBJS) $(TARGET)
-
-# Phony targets
-.PHONY: all clean debug
-
-# Dependencies
-main.o: hartree_fock.h
-utils.o: hartree_fock.h
-integrals.o: hartree_fock.h
-linalg.o: hartree_fock.h
-globals.o: hartree_fock.h
-ao2mo.o: hartree_fock.h
+	if test -f "$(BUILD_DIR)/CMakeCache.txt"; then cmake --build "$(BUILD_DIR)" --target clean; fi
+	if test -f "$(DEBUG_BUILD_DIR)/CMakeCache.txt"; then cmake --build "$(DEBUG_BUILD_DIR)" --target clean; fi
+	cmake -E rm -f MP2

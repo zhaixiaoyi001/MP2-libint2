@@ -95,28 +95,29 @@ using shellpair_list_t = std::unordered_map<size_t, std::vector<size_t>>;
 using shellpair_data_t = std::vector<std::vector<
     std::shared_ptr<libint2::ShellPair>>>;  // in same order as shellpair_list_t
 
-// Global variables (declared as extern)
-extern shellpair_list_t obs_shellpair_list;  // shellpair list for OBS
-extern shellpair_data_t obs_shellpair_data;  // shellpair data for OBS
-
 // Utility functions
 std::vector<Atom> read_geometry(const std::string& filename);
 int count_frozen_core_orbitals(const std::vector<Atom>& atoms,
-                               const std::string& basisname);
-Matrix compute_soad_guess(const std::vector<Atom>& atoms);
+                               const std::string& basisname,
+                               const std::vector<int>& core_electrons);
 Matrix compute_shellblock_norm(const BasisSet& obs, const Matrix& A);
+void write_molden_orbitals(std::ostream& output,
+                           const libint2::molden::Export& exporter,
+                           const std::vector<int>& core_electrons);
 void write_mp2_natural_orbitals(const std::string& filename,
                                const std::vector<Atom>& atoms,
                                const BasisSet& obs, const Matrix& C,
                                Eigen::Index n_frozen,
-                               const Matrix& density_mo);
+                               const Matrix& density_mo,
+                               const std::vector<int>& core_electrons);
 
 // One-body integral functions
 template <Operator obtype,
           typename OperatorParams =
               typename libint2::operator_traits<obtype>::oper_params_type>
 std::array<Matrix, libint2::operator_traits<obtype>::nopers> compute_1body_ints(
-    const BasisSet& obs, OperatorParams oparams = OperatorParams());
+    const BasisSet& obs, const shellpair_list_t& shellpairs,
+    OperatorParams oparams = OperatorParams());
 
 // Two-body integral functions
 template <libint2::Operator Kernel = libint2::Operator::coulomb>
@@ -124,7 +125,8 @@ Matrix compute_schwarz_ints(
     const BasisSet& bs1, const BasisSet& bs2 = BasisSet(),
     bool use_2norm = false,  // use infty norm by default
     typename libint2::operator_traits<Kernel>::oper_params_type params =
-        libint2::operator_traits<Kernel>::default_params());
+        libint2::operator_traits<Kernel>::default_params(),
+    bool verbose = true);
 
 Matrix compute_do_ints(const BasisSet& bs1, const BasisSet& bs2 = BasisSet(),
                        bool use_2norm = false  // use infty norm by default
@@ -133,23 +135,16 @@ Matrix compute_do_ints(const BasisSet& bs1, const BasisSet& bs2 = BasisSet(),
 // Shell pair functions
 std::tuple<shellpair_list_t, shellpair_data_t> compute_shellpairs(
     const BasisSet& bs1, const BasisSet& bs2 = BasisSet(),
-    double threshold = 1e-12);
+    double threshold = 1e-12, bool verbose = true);
 
 // Fock matrix functions
 Matrix compute_2body_fock(
     const BasisSet& obs, const Matrix& D,
+    const shellpair_list_t& shellpairs, const shellpair_data_t& shellpair_data,
     double precision = std::numeric_limits<
         double>::epsilon(),           // discard contributions smaller than this
-    const Matrix& Schwarz = Matrix()  // K_ij = sqrt(||(ij|ij)||_\infty); if
-                                      // empty, do not Schwarz screen
-);
-
-Matrix compute_2body_fock_general(
-    const BasisSet& obs, const Matrix& D, const BasisSet& D_bs,
-    bool D_is_sheldiagonal = false,  // set D_is_shelldiagonal if doing SOAD
-    double precision = std::numeric_limits<
-        double>::epsilon()  // discard contributions smaller than this
-);
+    const Matrix& Schwarz = Matrix(),  // optional shell-pair Schwarz bounds
+    bool verbose = true);
 
 // Linear algebra functions
 std::tuple<Matrix, Matrix, double> conditioning_orthogonalizer(
@@ -217,7 +212,8 @@ void parallel_do(Lambda& lambda) {
 // Template function implementations
 template <Operator obtype, typename OperatorParams>
 std::array<Matrix, libint2::operator_traits<obtype>::nopers> compute_1body_ints(
-    const BasisSet& obs, OperatorParams oparams) {
+    const BasisSet& obs, const shellpair_list_t& shellpairs,
+    OperatorParams oparams) {
   const auto n = obs.nbf();
   const auto nshells = obs.size();
   using libint2::nthreads;
@@ -252,7 +248,7 @@ std::array<Matrix, libint2::operator_traits<obtype>::nopers> compute_1body_ints(
       auto n1 = obs[s1].size();
 
       auto s1_offset = s1 * (s1 + 1) / 2;
-      for (auto s2 : obs_shellpair_list[s1]) {
+      for (auto s2 : shellpairs.at(s1)) {
         auto s12 = s1_offset + s2;
         if (s12 % nthreads != thread_id) continue;
 
@@ -285,7 +281,8 @@ std::array<Matrix, libint2::operator_traits<obtype>::nopers> compute_1body_ints(
 template <libint2::Operator Kernel>
 Matrix compute_schwarz_ints(
     const BasisSet& bs1, const BasisSet& _bs2, bool use_2norm,
-    typename libint2::operator_traits<Kernel>::oper_params_type params) {
+    typename libint2::operator_traits<Kernel>::oper_params_type params,
+    bool verbose) {
   const BasisSet& bs2 = (_bs2.empty() ? bs1 : _bs2);
   const auto nsh1 = bs1.size();
   const auto nsh2 = bs2.size();
@@ -306,8 +303,9 @@ Matrix compute_schwarz_ints(
     engines[i] = engines[0];
   }
 
-  std::cout << "computing Schwarz bound prerequisites (kernel=" << (int)Kernel
-            << ") ... ";
+  if (verbose)
+    std::cout << "computing Schwarz bound prerequisites (kernel=" << (int)Kernel
+              << ") ... ";
 
   libint2::Timers<1> timer;
   timer.set_now_overhead(25);
@@ -347,7 +345,7 @@ Matrix compute_schwarz_ints(
   libint2::parallel_do(compute);
 
   timer.stop(0);
-  std::cout << "done (" << timer.read(0) << " s)" << std::endl;
+  if (verbose) std::cout << "done (" << timer.read(0) << " s)" << std::endl;
 
   return K;
 }

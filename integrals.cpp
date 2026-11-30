@@ -26,18 +26,19 @@
 
 // Explicit instantiation of template functions
 template std::array<Matrix, libint2::operator_traits<libint2::Operator::overlap>::nopers>
-compute_1body_ints<libint2::Operator::overlap>(const BasisSet& obs, libint2::operator_traits<libint2::Operator::overlap>::oper_params_type oparams);
+compute_1body_ints<libint2::Operator::overlap>(const BasisSet& obs, const shellpair_list_t& shellpairs, libint2::operator_traits<libint2::Operator::overlap>::oper_params_type oparams);
 
 template std::array<Matrix, libint2::operator_traits<libint2::Operator::kinetic>::nopers>
-compute_1body_ints<libint2::Operator::kinetic>(const BasisSet& obs, libint2::operator_traits<libint2::Operator::kinetic>::oper_params_type oparams);
+compute_1body_ints<libint2::Operator::kinetic>(const BasisSet& obs, const shellpair_list_t& shellpairs, libint2::operator_traits<libint2::Operator::kinetic>::oper_params_type oparams);
 
 template std::array<Matrix, libint2::operator_traits<libint2::Operator::nuclear>::nopers>
-compute_1body_ints<libint2::Operator::nuclear>(const BasisSet& obs, libint2::operator_traits<libint2::Operator::nuclear>::oper_params_type oparams);
+compute_1body_ints<libint2::Operator::nuclear>(const BasisSet& obs, const shellpair_list_t& shellpairs, libint2::operator_traits<libint2::Operator::nuclear>::oper_params_type oparams);
 
 template Matrix compute_schwarz_ints<libint2::Operator::coulomb>(
     const BasisSet& bs1, const BasisSet& bs2,
     bool use_2norm,
-    libint2::operator_traits<libint2::Operator::coulomb>::oper_params_type params);
+    libint2::operator_traits<libint2::Operator::coulomb>::oper_params_type params,
+    bool verbose);
 
 Matrix compute_do_ints(const BasisSet& bs1, const BasisSet& bs2,
                        bool use_2norm) {
@@ -45,7 +46,7 @@ Matrix compute_do_ints(const BasisSet& bs1, const BasisSet& bs2,
 }
 
 std::tuple<shellpair_list_t, shellpair_data_t> compute_shellpairs(
-    const BasisSet& bs1, const BasisSet& _bs2, const double threshold) {
+    const BasisSet& bs1, const BasisSet& _bs2, double threshold, bool verbose) {
   const BasisSet& bs2 = (_bs2.empty() ? bs1 : _bs2);
   const auto nsh1 = bs1.size();
   const auto nsh2 = bs2.size();
@@ -65,7 +66,7 @@ std::tuple<shellpair_list_t, shellpair_data_t> compute_shellpairs(
     engines.push_back(engines[0]);
   }
 
-  std::cout << "computing non-negligible shell-pair list ... ";
+  if (verbose) std::cout << "computing non-negligible shell-pair list ... ";
 
   libint2::Timers<1> timer;
   timer.set_now_overhead(25);
@@ -118,7 +119,7 @@ std::tuple<shellpair_list_t, shellpair_data_t> compute_shellpairs(
   auto sort = [&](int thread_id) {
     for (auto s1 = 0l; s1 != nsh1; ++s1) {
       if (s1 % nthreads == thread_id) {
-        auto& list = splist[s1];
+        auto& list = splist.at(s1);
         std::sort(list.begin(), list.end());
       }
     }
@@ -154,7 +155,7 @@ std::tuple<shellpair_list_t, shellpair_data_t> compute_shellpairs(
     };
     for (auto s1 = 0l; s1 != nsh1; ++s1) {
       if (s1 % nthreads == thread_id) {
-        for (const auto& s2 : splist[s1]) {
+        for (const auto& s2 : splist.at(s1)) {
           if (screening_method == ScreeningMethod::Original ||
               screening_method == ScreeningMethod::Conservative)
             spdata[s1].emplace_back(std::make_shared<libint2::ShellPair>(
@@ -172,13 +173,16 @@ std::tuple<shellpair_list_t, shellpair_data_t> compute_shellpairs(
   libint2::parallel_do(make_spdata);
 
   timer.stop(0);
-  std::cout << "done (" << timer.read(0) << " s)" << std::endl;
+  if (verbose) std::cout << "done (" << timer.read(0) << " s)" << std::endl;
 
   return std::make_tuple(splist, spdata);
 }
 
 Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
-                          double precision, const Matrix& Schwarz) {
+                          const shellpair_list_t& shellpairs,
+                          const shellpair_data_t& shellpair_data,
+                          double precision, const Matrix& Schwarz,
+                          bool verbose) {
   const auto n = obs.nbf();
   const auto nshells = obs.size();
   using libint2::nthreads;
@@ -205,9 +209,11 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
   engines[0].set_precision(
       needed_engine_precision);  // N.B. precision will be adjusted for each
                                  // shellset
-  std::cout << "compute_2body_fock:precision = " << precision << std::endl;
-  std::cout << "will set Engine::precision as low as = "
-            << engines[0].precision() << std::endl;
+  if (verbose) {
+    std::cout << "compute_2body_fock:precision = " << precision << std::endl;
+    std::cout << "will set Engine::precision as low as = "
+              << engines[0].precision() << std::endl;
+  }
   for (size_t i = 1; i != nthreads; ++i) {
     engines[i] = engines[0];
   }
@@ -226,8 +232,10 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
 
 #if defined(REPORT_INTEGRAL_TIMINGS)
     auto& timer = timers[thread_id];
-    timer.clear();
-    timer.set_now_overhead(25);
+    if (verbose) {
+      timer.clear();
+      timer.set_now_overhead(25);
+    }
 #endif
 
     // loop over permutationally-unique set of shells
@@ -235,9 +243,9 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
       auto bf1_first = shell2bf[s1];  // first basis function in this shell
       auto n1 = obs[s1].size();       // number of basis functions in this shell
 
-      auto sp12_iter = obs_shellpair_data.at(s1).begin();
+      auto sp12_iter = shellpair_data.at(s1).begin();
 
-      for (const auto& s2 : obs_shellpair_list[s1]) {
+      for (const auto& s2 : shellpairs.at(s1)) {
         auto bf2_first = shell2bf[s2];
         auto n2 = obs[s2].size();
 
@@ -256,10 +264,10 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
                              std::max(D_shblk_norm(s2, s3), Dnorm12))
                   : 0.;
 
-          auto sp34_iter = obs_shellpair_data.at(s3).begin();
+          auto sp34_iter = shellpair_data.at(s3).begin();
 
           const auto s4_max = (s1 == s3) ? s2 : s3;
-          for (const auto& s4 : obs_shellpair_list[s3]) {
+          for (const auto& s4 : shellpairs.at(s3)) {
             if (s4 > s4_max)
               break;  // for each s3, s4 are stored in monotonically increasing
                       // order
@@ -293,7 +301,7 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
             auto s1234_deg = s12_deg * s34_deg * s12_34_deg;
 
 #if defined(REPORT_INTEGRAL_TIMINGS)
-            timer.start(0);
+            if (verbose) timer.start(0);
 #endif
 
             // vary precision for each shellset to guarantee precision of the
@@ -302,15 +310,14 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
                                                  : needed_engine_precision);
             engine.compute2<Operator::coulomb, BraKet::xx_xx, 0>(
                 obs[s1], obs[s2], obs[s3], obs[s4], sp12, sp34);
+#if defined(REPORT_INTEGRAL_TIMINGS)
+            if (verbose) timer.stop(0);
+#endif
             const auto* buf_1234 = buf[0];
             if (buf_1234 == nullptr)
               continue;  // if all integrals screened out, skip to next quartet
 
-            num_ints_computed += n1 * n2 * n3 * n4;
-
-#if defined(REPORT_INTEGRAL_TIMINGS)
-            timer.stop(0);
-#endif
+            if (verbose) num_ints_computed += n1 * n2 * n3 * n4;
 
             // 1) each shell set of integrals contributes up to 6 shell sets of
             // the Fock matrix:
@@ -361,143 +368,23 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
   }
 
 #if defined(REPORT_INTEGRAL_TIMINGS)
-  double time_for_ints = 0.0;
-  for (auto& t : timers) {
-    time_for_ints += t.read(0);
+  if (verbose) {
+    double time_for_ints = 0.0;
+    for (auto& t : timers) {
+      time_for_ints += t.read(0);
+    }
+    std::cout << "time for integrals = " << time_for_ints << std::endl;
+    for (int t = 0; t != nthreads; ++t) engines[t].print_timers();
   }
-  std::cout << "time for integrals = " << time_for_ints << std::endl;
-  for (int t = 0; t != nthreads; ++t) engines[t].print_timers();
 #endif
 
   Matrix GG = 0.5 * (G[0] + G[0].transpose());
 
-  std::cout << "# of integrals = " << num_ints_computed << std::endl;
+  if (verbose) std::cout << "# of integrals = " << num_ints_computed << std::endl;
 
   // symmetrize the result and return
   return GG;
 }
-
-Matrix compute_2body_fock_general(const BasisSet& obs, const Matrix& D,
-                                  const BasisSet& D_bs, bool D_is_shelldiagonal,
-                                  double precision) {
-  const auto n = obs.nbf();
-  const auto nshells = obs.size();
-  const auto n_D = D_bs.nbf();
-  assert(D.cols() == D.rows() && D.cols() == n_D);
-
-  using libint2::nthreads;
-  std::vector<Matrix> G(nthreads, Matrix::Zero(n, n));
-
-  // construct the 2-electron repulsion integrals engine
-  using libint2::Engine;
-  std::vector<Engine> engines(nthreads);
-  engines[0] = Engine(libint2::Operator::coulomb,
-                      std::max(obs.max_nprim(), D_bs.max_nprim()),
-                      std::max(obs.max_l(), D_bs.max_l()), 0);
-  engines[0].set_precision(precision);
-  for (size_t i = 1; i != nthreads; ++i) {
-    engines[i] = engines[0];
-  }
-  auto shell2bf = obs.shell2bf();
-  auto shell2bf_D = D_bs.shell2bf();
-
-  auto lambda = [&](int thread_id) {
-    auto& engine = engines[thread_id];
-    auto& g = G[thread_id];
-    const auto& buf = engine.results();
-
-    // loop over permutationally-unique set of shells
-    for (auto s1 = 0l, s1234 = 0l; s1 != nshells; ++s1) {
-      auto bf1_first = shell2bf[s1];  // first basis function in this shell
-      auto n1 = obs[s1].size();       // number of basis functions in this shell
-
-      for (auto s2 = 0; s2 <= s1; ++s2) {
-        auto bf2_first = shell2bf[s2];
-        auto n2 = obs[s2].size();
-
-        for (auto s3 = 0; s3 < D_bs.size(); ++s3) {
-          auto bf3_first = shell2bf_D[s3];
-          auto n3 = D_bs[s3].size();
-
-          auto s4_begin = D_is_shelldiagonal ? s3 : 0;
-          auto s4_fence = D_is_shelldiagonal ? s3 + 1 : D_bs.size();
-
-          for (auto s4 = s4_begin; s4 != s4_fence; ++s4, ++s1234) {
-            if (s1234 % nthreads != thread_id) continue;
-
-            auto bf4_first = shell2bf_D[s4];
-            auto n4 = D_bs[s4].size();
-
-            // compute the permutational degeneracy (i.e. # of equivalents) of
-            // the given shell set
-            auto s12_deg = (s1 == s2) ? 1.0 : 2.0;
-
-            if (s3 >= s4) {
-              auto s34_deg = (s3 == s4) ? 1.0 : 2.0;
-              auto s1234_deg = s12_deg * s34_deg;
-              // auto s1234_deg = s12_deg;
-              engine.compute2<Operator::coulomb, BraKet::xx_xx, 0>(
-                  obs[s1], obs[s2], D_bs[s3], D_bs[s4]);
-              const auto* buf_1234 = buf[0];
-              if (buf_1234 != nullptr) {
-                for (auto f1 = 0, f1234 = 0; f1 != n1; ++f1) {
-                  const auto bf1 = f1 + bf1_first;
-                  for (auto f2 = 0; f2 != n2; ++f2) {
-                    const auto bf2 = f2 + bf2_first;
-                    for (auto f3 = 0; f3 != n3; ++f3) {
-                      const auto bf3 = f3 + bf3_first;
-                      for (auto f4 = 0; f4 != n4; ++f4, ++f1234) {
-                        const auto bf4 = f4 + bf4_first;
-
-                        const auto value = buf_1234[f1234];
-                        const auto value_scal_by_deg = value * s1234_deg;
-                        g(bf1, bf2) += 2.0 * D(bf3, bf4) * value_scal_by_deg;
-                      }
-                    }
-                  }
-                }
-              }
-            }
-
-            engine.compute2<Operator::coulomb, BraKet::xx_xx, 0>(
-                obs[s1], D_bs[s3], obs[s2], D_bs[s4]);
-            const auto* buf_1324 = buf[0];
-            if (buf_1324 == nullptr)
-              continue;  // if all integrals screened out, skip to next quartet
-
-            for (auto f1 = 0, f1324 = 0; f1 != n1; ++f1) {
-              const auto bf1 = f1 + bf1_first;
-              for (auto f3 = 0; f3 != n3; ++f3) {
-                const auto bf3 = f3 + bf3_first;
-                for (auto f2 = 0; f2 != n2; ++f2) {
-                  const auto bf2 = f2 + bf2_first;
-                  for (auto f4 = 0; f4 != n4; ++f4, ++f1324) {
-                    const auto bf4 = f4 + bf4_first;
-
-                    const auto value = buf_1324[f1324];
-                    const auto value_scal_by_deg = value * s12_deg;
-                    g(bf1, bf2) -= D(bf3, bf4) * value_scal_by_deg;
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  };  // thread lambda
-
-  libint2::parallel_do(lambda);
-
-  // accumulate contributions from all threads
-  for (size_t i = 1; i != nthreads; ++i) {
-    G[0] += G[i];
-  }
-
-  // symmetrize the result and return
-  return 0.5 * (G[0] + G[0].transpose());
-}
-
 
 /**
  * 计算 MP2 相关能

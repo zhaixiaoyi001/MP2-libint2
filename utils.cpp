@@ -27,14 +27,31 @@
 #include <cstdlib>
 #include <numeric>
 #include <system_error>
-#include <libint2/chemistry/sto3g_atomic_density.h>
 #include <unistd.h>
+
+void write_molden_orbitals(std::ostream& output,
+                           const libint2::molden::Export& exporter,
+                           const std::vector<int>& core_electrons) {
+  exporter.write_prologue(output);
+  exporter.write_atoms(output);
+  exporter.write_basis(output);
+  if (std::any_of(core_electrons.begin(), core_electrons.end(),
+                  [](int count) { return count != 0; })) {
+    output << "[core]\n";
+    for (size_t i = 0; i < core_electrons.size(); ++i) {
+      if (core_electrons[i] != 0)
+        output << i + 1 << " : " << core_electrons[i] << '\n';
+    }
+  }
+  exporter.write_lcao(output);
+}
 
 void write_mp2_natural_orbitals(const std::string& filename,
                                const std::vector<Atom>& atoms,
                                const BasisSet& obs, const Matrix& C,
                                Eigen::Index n_frozen,
-                               const Matrix& density_mo) {
+                               const Matrix& density_mo,
+                               const std::vector<int>& core_electrons) {
   if (!density_mo.allFinite())
     throw std::runtime_error("MP2 density contains non-finite values");
 
@@ -84,7 +101,7 @@ void write_mp2_natural_orbitals(const std::string& filename,
     std::ofstream output(temporary_path);
     if (!output)
       throw std::runtime_error("Could not open the temporary file for " + filename);
-    exporter.write(output);
+    write_molden_orbitals(output, exporter, core_electrons);
     output.close();
     if (!output)
       throw std::runtime_error("Could not write " + filename);
@@ -120,14 +137,18 @@ std::vector<Atom> read_geometry(const std::string& filename) {
 
   // check the extension: if .xyz, assume the standard XYZ format, otherwise
   // throw an exception
-  if (filename.rfind(".xyz") != std::string::npos)
-    return libint2::read_dotxyz(iss);
-  else
+  if (filename.rfind(".xyz") == std::string::npos)
     throw std::invalid_argument{"only .xyz files are accepted"};
+  long long natoms;
+  if (!(iss >> natoms) || natoms <= 0)
+    throw std::invalid_argument("Expected a positive atom count in " + filename);
+  iss.seekg(0);
+  return libint2::read_dotxyz(iss);
 }
 
 int count_frozen_core_orbitals(const std::vector<Atom>& atoms,
-                               const std::string& basisname) {
+                               const std::string& basisname,
+                               const std::vector<int>& core_electrons) {
   std::string basis_family;
   for (const unsigned char ch : basisname) {
     if (ch != '+') basis_family += static_cast<char>(std::tolower(ch));
@@ -152,47 +173,28 @@ int count_frozen_core_orbitals(const std::vector<Atom>& atoms,
       {38, 14, 14}, // Rb-Sr
       {48, 18, 18}, // Y-Cd
       {53, 18, 23}, // In-I
+      // PySCF's chemcore_atm convention for Xe and heavier elements.
+      {70, 18, 18},   // Xe-Yb
+      {80, 23, 23},   // Lu-Hg
+      {103, 34, 34},  // Tl-Lr
+      {112, 50, 50},  // Rf-Cn
+      {118, 55, 55},  // Nh-Og
   };
 
   int count = 0;
-  for (const auto& atom : atoms) {
+  for (size_t i = 0; i < atoms.size(); ++i) {
+    const auto z = atoms[i].atomic_number;
     const auto range = std::find_if(
-        std::begin(core_ranges), std::end(core_ranges), [&](const CoreRange& core) {
-          return atom.atomic_number <= core.last_atomic_number;
+        std::begin(core_ranges), std::end(core_ranges), [z](const CoreRange& core) {
+          return z <= core.last_atomic_number;
         });
-    if (atom.atomic_number < 1 || range == std::end(core_ranges))
-      throw std::invalid_argument("Frozen core supports atomic numbers 1 through 53. Got " +
-                                  std::to_string(atom.atomic_number));
-    count += freeze_g2 ? range->g2_count : range->default_count;
+    if (z < 1 || range == std::end(core_ranges))
+      throw std::invalid_argument("Invalid atomic number for frozen core: " +
+                                  std::to_string(z));
+    const auto all_electron_count = freeze_g2 ? range->g2_count : range->default_count;
+    count += std::max(0, all_electron_count - core_electrons[i] / 2);
   }
   return count;
-}
-
-// computes Superposition-Of-Atomic-Densities guess for the molecular density
-// matrix
-// in minimal basis; occupies subshells by smearing electrons evenly over the
-// orbitals
-Matrix compute_soad_guess(const std::vector<Atom>& atoms) {
-  // compute number of atomic orbitals
-  size_t nao = 0;
-  for (const auto& atom : atoms) {
-    const auto Z = atom.atomic_number;
-    nao += libint2::sto3g_num_ao(Z);
-  }
-
-  // compute the minimal basis density
-  Matrix D = Matrix::Zero(nao, nao);
-  size_t ao_offset = 0;  // first AO of this atom
-  for (const auto& atom : atoms) {
-    const auto Z = atom.atomic_number;
-    const auto& occvec = libint2::sto3g_ao_occupation_vector(Z);
-    for (const auto& occ : occvec) {
-      D(ao_offset, ao_offset) = occ;
-      ++ao_offset;
-    }
-  }
-
-  return D * 0.5;  // we use densities normalized to # of electrons/2
 }
 
 Matrix compute_shellblock_norm(const BasisSet& obs, const Matrix& A) {
