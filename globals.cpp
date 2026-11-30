@@ -21,10 +21,6 @@
 
 #include "hartree_fock.h"
 
-// Global variable definitions
-shellpair_list_t obs_shellpair_list;  // shellpair list for OBS
-shellpair_data_t obs_shellpair_data;  // shellpair data for OBS
-
 // libint2 namespace variable definition
 namespace libint2 {
 int nthreads;

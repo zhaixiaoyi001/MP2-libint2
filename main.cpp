@@ -20,7 +20,9 @@
  *
  */
 
-#include "hartree_fock.h"
+#include "ecp.h"
+
+#include <charconv>
 
 int main(int argc, char* argv[]) {
   using std::cerr;
@@ -28,28 +30,84 @@ int main(int argc, char* argv[]) {
   using std::endl;
 
   try {
+    std::vector<std::string> positional_args;
+    std::vector<std::string> ecp_options;
+    std::string mp2_option;
+    int thread_count = 1;
+    bool parse_options = true;
+    bool show_help = false;
+    bool export_natural_orbitals = false;
+    for (int i = 1; i < argc; ++i) {
+      const std::string arg = argv[i];
+      if (parse_options && arg == "--") {
+        parse_options = false;
+      } else if (parse_options && (arg == "--help" || arg == "-h")) {
+        show_help = true;
+      } else if (parse_options && arg == "-np") {
+        if (i + 1 == argc)
+          throw std::invalid_argument("-np requires a thread count");
+        const std::string value = argv[++i];
+        const auto end = value.data() + value.size();
+        const auto [ptr, error] = std::from_chars(value.data(), end, thread_count);
+        if (error != std::errc{} || ptr != end || thread_count < 1 ||
+            thread_count > (1 << 16))
+          throw std::invalid_argument("-np requires an integer from 1 to 65536");
+      } else if (parse_options && arg == "--natural-orbitals") {
+        export_natural_orbitals = true;
+      } else if (parse_options && arg == "--ecp") {
+        if (i + 1 == argc || argv[i + 1][0] == '-')
+          throw std::invalid_argument("--ecp requires ELEMENT=FILE");
+        ecp_options.emplace_back(argv[++i]);
+      } else if (parse_options && (arg == "--frozen-core" || arg == "--full")) {
+        if (!mp2_option.empty() && mp2_option != arg)
+          throw std::invalid_argument(
+              "--frozen-core and --full are mutually exclusive");
+        mp2_option = arg;
+      } else if (parse_options && !arg.empty() && arg.front() == '-') {
+        throw std::invalid_argument("Unknown option " + arg + ". See --help.");
+      } else {
+        positional_args.push_back(arg);
+      }
+    }
+    if (positional_args.size() > 2)
+      throw std::invalid_argument(
+          "Expected at most a geometry file and a basis set. See --help.");
+    if (show_help) {
+      cout << "Usage: " << argv[0]
+           << " [-np N] [--frozen-core | --full] [--natural-orbitals]\n"
+           << "       [--ecp ELEMENT=FILE]... [geometry.xyz [basis]]\n"
+           << "  -np N               Number of threads (default: 1)\n"
+           << "  --frozen-core       Freeze core orbitals in MP2 (default)\n"
+           << "  --full              Correlate all electrons in MP2\n"
+           << "  --natural-orbitals  Write unrelaxed MP2 orbitals to mp2-no.molden\n"
+           << "                      Requires a completed MP2 calculation. RHF uses hf.molden.\n"
+           << "  --ecp ELEMENT=FILE  Use a MOLPRO ECP file for an element (repeatable)\n"
+           << "  RHF initial guess: SAD (superposition of atomic densities)\n"
+           << "  Defaults: h2o.xyz aug-cc-pVDZ\n";
+      return 0;
+    }
+
+    const bool frozen_core = mp2_option != "--full";
+
     /*** =========================== ***/
     /*** initialize molecule         ***/
     /*** =========================== ***/
 
-    // read geometry from a file; by default read from h2o.xyz, else take
-    // filename (.xyz) from the command line
-    const auto filename = (argc > 1) ? argv[1] : "h2o.xyz";
-    const auto basisname = (argc > 2) ? argv[2] : "aug-cc-pVDZ";
+    const auto filename =
+        positional_args.empty() ? "h2o.xyz" : positional_args[0];
+    const auto basisname =
+        positional_args.size() < 2 ? "aug-cc-pVDZ" : positional_args[1];
     bool do_density_fitting = false;
     double cholesky_threshold = 1e-4;
-    std::vector<Atom> atoms = read_geometry(filename);
+    const auto atoms = read_geometry(filename);
+    libint2::Shell::do_enforce_unit_normalization(false);
+    const auto [obs, ecp] = load_molecular_basis(basisname, atoms, ecp_options);
+    const bool has_ecp = ecp.potentials.getN() != 0;
 
     // set up thread pool
     {
       using libint2::nthreads;
-      auto nthreads_cstr = getenv("LIBINT_NUM_THREADS");
-      nthreads = 1;
-      if (nthreads_cstr && strcmp(nthreads_cstr, "")) {
-        std::istringstream iss(nthreads_cstr);
-        iss >> nthreads;
-        if (nthreads > 1 << 16 || nthreads <= 0) nthreads = 1;
-      }
+      nthreads = thread_count;
 #if defined(_OPENMP)
       omp_set_num_threads(nthreads);
 #endif
@@ -62,11 +120,29 @@ int main(int argc, char* argv[]) {
                 << " threads" << std::endl;
     }
 
-    // count the number of electrons
+    auto point_charges = libint2::make_point_charges(atoms);
     auto nelectron = 0;
-    for (auto i = 0; i < atoms.size(); ++i) nelectron += atoms[i].atomic_number;
+    for (size_t i = 0; i < atoms.size(); ++i) {
+      const int charge = atoms[i].atomic_number - ecp.core_electrons[i];
+      point_charges[i].first = charge;
+      nelectron += charge;
+    }
+    if (nelectron <= 0 || nelectron % 2 != 0)
+      throw std::invalid_argument("RHF requires a positive even electron count. Got " +
+                                  std::to_string(nelectron));
     const auto ndocc = nelectron / 2;
+    const int n_frozen =
+        frozen_core ? count_frozen_core_orbitals(atoms, basisname, ecp.core_electrons) : 0;
+    if (n_frozen > ndocc)
+      throw std::invalid_argument(
+          "Frozen core count exceeds the number of occupied orbitals");
     cout << "# of electrons = " << nelectron << endl;
+    for (int i = 0; i < ecp.potentials.getN(); ++i) {
+      const auto atom = ecp.potentials.getAtom(i);
+      cout << "ECP on atom " << atom + 1 << " ("
+           << libint2::chemistry::get_element_info().at(atoms[atom].atomic_number - 1).symbol
+           << ") replaces " << ecp.core_electrons[atom] << " core electrons\n";
+    }
 
     // compute the nuclear repulsion energy
     auto enuc = 0.0;
@@ -77,19 +153,16 @@ int main(int argc, char* argv[]) {
         auto zij = atoms[i].z - atoms[j].z;
         auto r2 = xij * xij + yij * yij + zij * zij;
         auto r = sqrt(r2);
-        enuc += atoms[i].atomic_number * atoms[j].atomic_number / r;
+        enuc += point_charges[i].first * point_charges[j].first / r;
       }
     cout << "Nuclear repulsion energy = " << std::setprecision(15) << enuc
          << endl;
-
-    libint2::Shell::do_enforce_unit_normalization(false);
 
     cout << "Atomic Cartesian coordinates (a.u.):" << endl;
     for (const auto& a : atoms)
       std::cout << a.atomic_number << " " << a.x << " " << a.y << " " << a.z
                 << std::endl;
 
-    BasisSet obs(basisname, atoms);
     cout << "orbital basis set rank = " << obs.nbf() << endl;
 
     // initializes the Libint integrals library ... now ready to compute
@@ -100,12 +173,13 @@ int main(int argc, char* argv[]) {
     /*** =========================== ***/
 
     // compute OBS non-negligible shell-pair list
+    shellpair_list_t obs_shellpairs;
+    shellpair_data_t obs_shellpair_data;
     {
       const auto tstart = std::chrono::high_resolution_clock::now();
-      std::tie(obs_shellpair_list, obs_shellpair_data) =
-          compute_shellpairs(obs);
+      std::tie(obs_shellpairs, obs_shellpair_data) = compute_shellpairs(obs);
       size_t nsp = 0;
-      for (auto& sp : obs_shellpair_list) {
+      for (const auto& sp : obs_shellpairs) {
         nsp += sp.second.size();
       }
       const auto tstop = std::chrono::high_resolution_clock::now();
@@ -117,13 +191,14 @@ int main(int argc, char* argv[]) {
     }
 
     // compute one-body integrals
-    auto S = compute_1body_ints<Operator::overlap>(obs)[0];
-    auto T = compute_1body_ints<Operator::kinetic>(obs)[0];
-    auto V = compute_1body_ints<Operator::nuclear>(
-        obs, libint2::make_point_charges(atoms))[0];
+    auto S = compute_1body_ints<Operator::overlap>(obs, obs_shellpairs)[0];
+    auto T = compute_1body_ints<Operator::kinetic>(obs, obs_shellpairs)[0];
+    auto V = compute_1body_ints<Operator::nuclear>(obs, obs_shellpairs,
+                                                  point_charges)[0];
     Matrix H = T + V;
     T.resize(0, 0);
     V.resize(0, 0);
+    if (has_ecp) H += compute_ecp_integrals(obs, ecp.potentials);
 
     // compute orthogonalizer X such that X.transpose() . S . X = I
     Matrix X, Xinv;
@@ -140,46 +215,20 @@ int main(int argc, char* argv[]) {
         1.0 / std::numeric_limits<double>::epsilon();
     std::tie(X, Xinv, XtX_condition_number) =
         conditioning_orthogonalizer(S, S_condition_number_threshold);
+    if (ndocc > X.cols())
+      throw std::invalid_argument("Orbital basis cannot accommodate " +
+                                  std::to_string(ndocc) + " occupied orbitals");
 
-    Matrix D;
+    const auto guess_start = std::chrono::high_resolution_clock::now();
+    cout << "Forming SAD initial guess" << endl;
+    Matrix D = compute_sad_guess(atoms, obs, ecp);
+    const std::chrono::duration<double> guess_time =
+        std::chrono::high_resolution_clock::now() - guess_start;
+    cout << "SAD initial guess complete (" << guess_time.count() << " s)" << endl;
+
     Matrix C;
     Matrix C_occ;
-    Matrix C_virt;
-    Matrix evals;
-    {  // use SOAD as the guess density
-      const auto tstart = std::chrono::high_resolution_clock::now();
-
-      auto D_minbs =
-          compute_soad_guess(atoms);  // compute guess in minimal basis
-      BasisSet minbs("STO-3G", atoms);
-      if (minbs == obs)
-        D = D_minbs;
-      else {  // if basis != minimal basis, map non-representable SOAD guess
-              // into the AO basis
-              // by diagonalizing a Fock matrix
-        std::cout << "projecting SOAD into AO basis ... ";
-        auto F = H;
-        F += compute_2body_fock_general(
-            obs, D_minbs, minbs, true /* SOAD_D_is_shelldiagonal */,
-            std::numeric_limits<double>::epsilon()  // this is cheap, no reason
-                                                    // to be cheaper
-        );
-
-        // solve F C = e S C by (conditioned) transformation to F' C' = e C',
-        // where
-        // F' = X.transpose() . F . X; the original C is obtained as C = X . C'
-        Eigen::SelfAdjointEigenSolver<Matrix> eig_solver(X.transpose() * F * X);
-        C = X * eig_solver.eigenvectors();
-
-        // compute density, D = C(occ) . C(occ)T
-        C_occ = C.leftCols(ndocc);
-        D = C_occ * C_occ.transpose();
-
-        const auto tstop = std::chrono::high_resolution_clock::now();
-        const std::chrono::duration<double> time_elapsed = tstop - tstart;
-        std::cout << "done (" << time_elapsed.count() << " s)" << std::endl;
-      }
-    }
+    Eigen::VectorXd evals;
 
     // pre-compute data for Schwarz bounds
     auto K = compute_schwarz_ints<>(obs);
@@ -242,7 +291,8 @@ int main(int argc, char* argv[]) {
         const auto precision_F = std::min(
             std::min(1e-3 / XtX_condition_number, 1e-7),
             std::max(rms_error / 1e4, std::numeric_limits<double>::epsilon()));
-        F += compute_2body_fock(obs, D_diff, precision_F, K);
+        F += compute_2body_fock(obs, D_diff, obs_shellpairs,
+                                obs_shellpair_data, precision_F, K);
       }
 
       // compute HF energy with the non-extrapolated Fock matrix
@@ -287,20 +337,40 @@ int main(int argc, char* argv[]) {
 
     printf("** Hartree-Fock energy = %20.12f\n\n\n", ehf + enuc);
     printf("*******************************************************\n");
-    printf("**Start MP2 calculation\n");
 
-    C_occ = C.leftCols(ndocc);
-    C_virt = C.rightCols(C.cols()-ndocc);
-    // Calculate MP2 energy
+    const int n_active_occ = ndocc - n_frozen;
+    const auto n_virt = C.cols() - ndocc;
+    const char* mp2_skip_reason = nullptr;
+    if (n_active_occ == 0)
+      mp2_skip_reason = "no active occupied orbitals";
+    else if (n_virt == 0)
+      mp2_skip_reason = "no virtual orbitals";
+
+    if (mp2_skip_reason)
+      cout << "** MP2 skipped: " << mp2_skip_reason << endl;
+    else
+      printf("**Start MP2 calculation\n");
+    cout << "** MP2 mode = " << (frozen_core ? "Frozen core" : "Full") << '\n'
+         << "** Frozen occupied orbitals = " << n_frozen << '\n'
+         << "** Correlated occupied orbitals = " << n_active_occ << endl;
+
+    C_occ = C.middleCols(n_frozen, n_active_occ);
+    const Matrix C_virt = C.rightCols(n_virt);
+    const Eigen::VectorXd mp2_evals = evals.tail(n_active_occ + n_virt);
+    Matrix mp2_density;
 
     const auto tstart = std::chrono::high_resolution_clock::now();
-    auto emp2 = cal_mp2_batch(obs, C_occ, C_virt, evals, 80);
+    const double emp2 = cal_mp2_batch(obs, C_occ, C_virt, mp2_evals, 80,
+                                     export_natural_orbitals ? &mp2_density : nullptr,
+                                     &K);
     const auto tstop = std::chrono::high_resolution_clock::now();
     const std::chrono::duration<double> time_elapsed = tstop - tstart;
     
     printf("** MP2 correction energy = %20.12f\n", emp2);
     printf("** Total energy = %20.12f\n", ehf + enuc + emp2);
-    printf("** The MP2 computation completed in %10.5lf seconds.\n", time_elapsed.count());
+    if (!mp2_skip_reason)
+      printf("** The MP2 computation completed in %10.5lf seconds.\n",
+             time_elapsed.count());
 
     // try dumping orbs to a molden file
     try {
@@ -311,13 +381,26 @@ int main(int argc, char* argv[]) {
       libint2::molden::Export xport(atoms, obs, C, occs, evals);
       const auto molden_file_name = "hf.molden";
       std::ofstream molden_file(molden_file_name);
-      xport.write(molden_file);
+      write_molden_orbitals(molden_file, xport, ecp.core_electrons);
       std::cout << "wrote HF orbitals to " << molden_file_name << std::endl;
     } catch (std::logic_error& e) {
       if (std::strstr(e.what(), "molden::Export") == nullptr) throw e;
     }
 
-  libint2::finalize();  // done with libint
+    if (export_natural_orbitals) {
+      if (mp2_skip_reason) {
+        cerr << "Cannot export MP2 natural orbitals: MP2 was skipped ("
+             << mp2_skip_reason << ")." << endl;
+        libint2::finalize();
+        return 1;
+      }
+      const auto molden_file_name = "mp2-no.molden";
+      write_mp2_natural_orbitals(molden_file_name, atoms, obs, C, n_frozen,
+                                 mp2_density, ecp.core_electrons);
+      cout << "wrote MP2 natural orbitals to " << molden_file_name << endl;
+    }
+
+    libint2::finalize();  // done with libint
 
   }  // end of try block; if any exceptions occurred, report them and exit
      // cleanly
